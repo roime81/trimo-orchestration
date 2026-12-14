@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+const dir=await mkdtemp(join(tmpdir(),'orchas-ci-'));
+const origin='http://127.0.0.1:4178';
+let child;
+async function boot(){child=spawn(process.execPath,['build'],{env:{...process.env,PORT:'4178',HOST:'127.0.0.1',ORIGIN:origin,ORCHAS_DATA_DIR:dir,ORCHAS_ADMIN_PASSWORD:'admin'},stdio:'inherit'});for(let i=0;i<120;i++){try{const r=await fetch(origin+'/api');if(r.ok)return}catch{}await new Promise(r=>setTimeout(r,500))}throw Error('Server failed to start')}
+async function stop(){if(!child||child.exitCode!==null)return;const exited=new Promise(r=>child.once('exit',r));child.kill();await exited}
+let cookie='';
+async function post(action,fields={},expected=200){const r=await fetch(origin+'/api',{method:'POST',headers:{origin,'content-type':'application/json',cookie},body:JSON.stringify({action,...fields})});const data=await r.json();assert.equal(r.status,expected,JSON.stringify(data));const c=r.headers.get('set-cookie');if(c)cookie=c.split(';')[0];return data}
+async function state(){return (await fetch(origin+'/api',{headers:{cookie}})).json()}
+try{
+ await boot();assert.equal((await fetch(origin)).status,200);assert.equal((await fetch(origin+'/workspace')).status,200);
+ await post('login',{username:'admin',password:'admin'});assert.equal((await state()).user.must_change,true);
+ await post('saveAgent',{name:'blocked'},403);
+ const admin=await post('changePassword',{current:'admin',password:'admin-password-long'});
+ assert.equal(admin.recovery.length,64);
+ const a=await post('saveAgent',{name:'Research',prompt:'Test'});
+ const b=await post('saveAgent',{name:'Reviewer'});
+ await post('link',{source:a.id,target:b.id});
+ await post('saveWorkflow',{name:'Research flow',steps:[a.id,b.id]});
+ const firstCookie=cookie;
+ await post('logout');await post('register',{username:'second',email:'second@example.com',password:'a-strong-password'});
+ assert.equal((await state()).agents.length,0);await post('deleteAgent',{id:a.id},404);
+ await post('logout');cookie=firstCookie;await post('login',{username:'admin',password:'admin-password-long'});
+ assert.equal((await state()).agents.length,2);
+ const session=cookie;await stop();await boot();cookie=session;
+ const restored=await state();assert.equal(restored.agents.length,2);assert.equal(restored.links.length,1);assert.equal(restored.workflows.length,1);
+ await post('logout');assert.equal((await post('recoverUsername',{recovery:admin.recovery})).username,'admin');
+ const reset=await post('resetPassword',{recovery:admin.recovery,password:'new-admin-password'});assert.equal(reset.recovery.length,64);await post('resetPassword',{recovery:admin.recovery,password:'another-password'},400);
+ await post('login',{username:'admin',password:'new-admin-password'});assert.equal((await state()).agents.length,2);
+ console.log('Orchas HTTP smoke: authentication, account isolation, persistence, recovery passed');
+}finally{await stop();await rm(dir,{recursive:true,force:true})}
