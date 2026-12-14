@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto';
 import {database} from '$lib/server/db.js';
 import {token,digest,hashPassword,verifyPassword,seal,planSteps} from '$lib/server/security.js';
 import {providers,invoke} from '$lib/server/llm.js';
+import {executeSteps} from '$lib/server/execution.js';
 const cookie='orchas_session';
 const fail=(message,status=400)=>json({error:message},{status});
 const safeUser=u=>({id:u.id,username:u.username,email:u.email,must_change:u.must_change});
@@ -73,6 +74,25 @@ export async function POST({request,cookies,url,getClientAddress}){
  else {const n=Number((await db.query('SELECT count(*) AS n FROM agents WHERE user_id=$1',[id])).rows[0].n);await db.query('INSERT INTO agents(id,user_id,name,description,prompt,provider,model,secret,x,y) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',[aid,id,name,txt(b.description,1000),txt(b.prompt),provider,model,secret,60+n%3*250,80+Math.floor(n/3)*150])}
  await audit(action,aid);return json({id:aid});
  }
+ if(action==='duplicateAgent'){
+ const a=await owned(b.id);if(!a)return fail('Agent not found.',404);
+ const aid=randomUUID();
+ await db.query('INSERT INTO agents(id,user_id,name,description,prompt,provider,model,x,y) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',[aid,id,(a.name.slice(0,73)+' (copy)'),a.description,a.prompt,a.provider,a.model,Math.min(a.x+35,10000),Math.min(a.y+105,10000)]);
+ await audit(action,aid);return json({id:aid});
+ }
+ if(action==='layoutAgents'){
+ const rows=(await db.query('SELECT id FROM agents WHERE user_id=$1 ORDER BY created_at,id',[id])).rows;
+ await db.transaction(async tx=>{for(let i=0;i<rows.length;i++)await tx.query('UPDATE agents SET x=$1,y=$2 WHERE user_id=$3 AND id=$4',[60+i%4*240,60+Math.floor(i/4)*140,id,rows[i].id])});
+ await audit(action);return json({ok:true});
+ }
+ if(action==='testModel'){
+ const a=await owned(b.id);if(!a)return fail('Agent not found.',404);
+ try{const answer=await invoke(a,[{role:'user',content:'Reply briefly to confirm this connection is working.'}],key);await audit(action,a.id);return json({answer})}catch(e){return fail(e.message,502)}
+ }
+ if(action==='clearChat'){
+ const a=await owned(b.id);if(!a)return fail('Agent not found.',404);
+ await db.query('DELETE FROM messages WHERE user_id=$1 AND agent_id=$2',[id,a.id]);await audit(action,a.id);return json({ok:true});
+ }
  if(action==='deleteAgent'){
  if(!await owned(b.id))return fail('Agent not found.',404);
  await db.transaction(async tx=>{const w=(await tx.query('SELECT id,steps FROM workflows WHERE user_id=$1',[id])).rows;for(const f of w)if(f.steps.includes(b.id))await tx.query('UPDATE workflows SET steps=$1::jsonb WHERE id=$2 AND user_id=$3',[JSON.stringify(f.steps.filter(x=>x!==b.id)),f.id,id]);await tx.query('DELETE FROM agents WHERE id=$1 AND user_id=$2',[b.id,id])});
@@ -97,18 +117,23 @@ export async function POST({request,cookies,url,getClientAddress}){
  const name=txt(b.name,80);if(!name)return fail('Workflow name required.');
  const agents=(await db.query('SELECT id FROM agents WHERE user_id=$1',[id])).rows;
  let steps;try{steps=planSteps(b.steps,agents)}catch(e){return fail(e.message)}
+ const mode=b.mode??'sequential';if(!['sequential','parallel'].includes(mode))return fail('Invalid execution mode.');
  const wid=b.id||randomUUID();
- if(b.id){const r=await db.query('UPDATE workflows SET name=$1,steps=$2::jsonb WHERE id=$3 AND user_id=$4 RETURNING id',[name,JSON.stringify(steps),wid,id]);if(!r.rows.length)return fail('Workflow not found.',404)}
- else await db.query('INSERT INTO workflows(id,user_id,name,steps) VALUES($1,$2,$3,$4::jsonb)',[wid,id,name,JSON.stringify(steps)]);
+ if(b.id){const r=await db.query('UPDATE workflows SET name=$1,steps=$2::jsonb,mode=$5 WHERE id=$3 AND user_id=$4 RETURNING id',[name,JSON.stringify(steps),wid,id,mode]);if(!r.rows.length)return fail('Workflow not found.',404)}
+ else await db.query('INSERT INTO workflows(id,user_id,name,steps,mode) VALUES($1,$2,$3,$4::jsonb,$5)',[wid,id,name,JSON.stringify(steps),mode]);
  await audit(action,wid);return json({id:wid});
  }
  if(action==='deleteWorkflow'){await db.query('DELETE FROM workflows WHERE id=$1 AND user_id=$2',[b.id,id]);await audit(action,b.id);return json({ok:true})}
  if(action==='runWorkflow'){
  const w=(await db.query('SELECT * FROM workflows WHERE id=$1 AND user_id=$2',[b.id,id])).rows[0];
  const input=txt(b.input);if(!w||!input||!w.steps.length)return fail('Choose a valid workflow and input.');
- const rid=randomUUID(),out=[];let content=input;
- await db.query("INSERT INTO runs(id,user_id,workflow_id,status,input) VALUES($1,$2,$3,'running',$4)",[rid,id,w.id,input]);
- try{for(const aid of w.steps){const a=await owned(aid);if(!a)throw new Error('Workflow agent was removed.');content=await invoke(a,[{role:'user',content}],key);out.push({agent:a.name,output:content});await db.query('UPDATE runs SET output=$1::jsonb WHERE id=$2 AND user_id=$3',[JSON.stringify(out),rid,id])}await db.query("UPDATE runs SET status='completed' WHERE id=$1 AND user_id=$2",[rid,id])}catch(e){out.push({error:e.message});await db.query("UPDATE runs SET status='failed',output=$1::jsonb WHERE id=$2 AND user_id=$3",[JSON.stringify(out),rid,id])}
+ const rid=randomUUID(),mode=w.mode||'sequential';
+ const selected=[];for(const aid of w.steps){const a=await owned(aid);if(!a)return fail('A workflow agent was removed.');if(!a.provider||!a.model||(!a.secret&&a.provider!=='custom'))return fail('Configure the model and credentials for '+a.name+' first.');selected.push(a)}
+ await db.query("INSERT INTO runs(id,user_id,workflow_id,status,input,mode) VALUES($1,$2,$3,'running',$4,$5)",[rid,id,w.id,input,mode]);
+ try{
+ const result=await executeSteps({agents:selected,input,mode,invoke:(a,content)=>invoke(a,[{role:'user',content}],key),onProgress:out=>db.query('UPDATE runs SET output=$1::jsonb WHERE id=$2 AND user_id=$3',[JSON.stringify(out),rid,id])});
+ await db.query('UPDATE runs SET status=$1,output=$2::jsonb WHERE id=$3 AND user_id=$4',[result.status,JSON.stringify(result.output),rid,id]);
+ }catch(e){await db.query("UPDATE runs SET status='failed' WHERE id=$1 AND user_id=$2",[rid,id]);}
  await audit(action,rid);return json({id:rid});
  }
  return fail('Unknown action.',404);

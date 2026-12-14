@@ -30,3 +30,7 @@ Workflows run agents sequentially, passing each response to the next agent, and 
 ## Storage and security
 
 All account objects are scoped by authenticated user ID. Sessions are hashed and stored in PGlite. Passwords use salted scrypt. API credentials use AES-256-GCM. Default password must be changed before workspace mutations. Production deployment still requires security review, HTTPS, backups and rate-limit hardening.
+
+## Orchestration enhancements
+
+Workflows support sequential execution and bounded parallel fan-out (four concurrent requests per run). Parallel outputs are retained separately in configured agent order; partial success is explicitly recorded. Existing databases receive additive mode columns on startup. The graph displays sequential workflow edges only; parallel groups are visible in the workflow builder. Search and provider filters do not change persistent graph data. Auto layout persists a four-column grid. Agent duplication copies configuration but excludes credentials, conversations and links. Model testing uses the saved configuration and consumes a real provider request. Chat clearing is permanent. All actions remain user scoped. These changes have not yet passed CI.

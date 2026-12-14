@@ -17,8 +17,10 @@ export const init=async()=>{
  CREATE TABLE IF NOT EXISTS agents(id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, name text NOT NULL, description text NOT NULL DEFAULT '', prompt text NOT NULL DEFAULT '', provider text NOT NULL DEFAULT '', model text NOT NULL DEFAULT '', secret text NOT NULL DEFAULT '', x integer NOT NULL DEFAULT 100, y integer NOT NULL DEFAULT 100, created_at timestamptz DEFAULT now(), UNIQUE(user_id,id));
  CREATE TABLE IF NOT EXISTS links(user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, source text NOT NULL, target text NOT NULL, PRIMARY KEY(user_id,source,target), FOREIGN KEY(user_id,source) REFERENCES agents(user_id,id) ON DELETE CASCADE, FOREIGN KEY(user_id,target) REFERENCES agents(user_id,id) ON DELETE CASCADE, CHECK(source<>target));
  CREATE TABLE IF NOT EXISTS workflows(id text PRIMARY KEY,user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,name text NOT NULL,steps jsonb NOT NULL DEFAULT '[]',created_at timestamptz DEFAULT now());
+ ALTER TABLE workflows ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'sequential';
  CREATE TABLE IF NOT EXISTS messages(id text PRIMARY KEY,user_id text NOT NULL,agent_id text NOT NULL,role text NOT NULL,content text NOT NULL,created_at timestamptz DEFAULT now(),FOREIGN KEY(user_id,agent_id) REFERENCES agents(user_id,id) ON DELETE CASCADE);
  CREATE TABLE IF NOT EXISTS runs(id text PRIMARY KEY,user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,workflow_id text REFERENCES workflows(id) ON DELETE SET NULL,status text NOT NULL,input text NOT NULL,output jsonb NOT NULL DEFAULT '[]',created_at timestamptz DEFAULT now());
+ ALTER TABLE runs ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'sequential';
  CREATE TABLE IF NOT EXISTS audit(id text PRIMARY KEY,user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,action text NOT NULL,detail text NOT NULL DEFAULT '',created_at timestamptz DEFAULT now());
  `);
  const p=process.env.ORCHAS_ADMIN_PASSWORD||'admin';
