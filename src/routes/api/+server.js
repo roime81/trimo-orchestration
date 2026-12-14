@@ -18,6 +18,7 @@ export async function POST({request,cookies,url,getClientAddress}){
  if(request.headers.get('origin')!==url.origin)return fail('Request origin rejected. Configure ORIGIN for reverse proxies.',403);
  if(!request.headers.get('content-type')?.includes('application/json'))return fail('JSON required.',415);
  let b;try{const raw=await request.text();if(raw.length>100000)return fail('Request too large.',413);b=JSON.parse(raw)}catch{return fail('Invalid JSON.')}
+ if(!b||typeof b!=='object'||Array.isArray(b))return fail('Invalid request.');
  const {db,key}=await database();const u=await current(db,cookies);
  const action=b.action;
  try{
